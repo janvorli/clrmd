@@ -68,5 +68,10 @@ namespace Microsoft.Diagnostics.Runtime
         /// <see cref="ClrHeap.EnumerateRoots"/>.
         /// </summary>
         StaticVar = 10,
+
+        /// <summary>
+        /// An immortal object on the frozen heap of a non-standard collector.
+        /// </summary>
+        FrozenObject = 11,
     }
 }

@@ -24,6 +24,7 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
         private readonly SosDac14? _sos14;
         private readonly ISOSDac16? _sos16;
         private readonly ISOSDac17? _sos17;
+        private readonly SOSGCHeapWalk? _gcHeapWalk;
 
         // These service singletons are read on a lock-free fast path in GetService and
         // published under _serviceLock, so they must be volatile to give the fast-path
@@ -39,6 +40,7 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
         private volatile IAbstractThreadHelpers? _threadHelper;
         private volatile IAbstractTypeHelpers? _typeHelper;
         private volatile IAbstractStressLog? _stressLog;
+        private volatile IAbstractGCHeapWalker? _gcHeapWalker;
 
         private bool _disposed;
         private readonly object _serviceLock = new();
@@ -85,6 +87,7 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
                 _sos14 = _process.CreateSOSDacInterface14();
                 _sos16 = _process.CreateSOSDacInterface16();
                 _sos17 = _process.CreateSOSDacInterface17();
+                _gcHeapWalk = _process.CreateSOSGCHeapWalk();
             }
             catch
             {
@@ -100,6 +103,7 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
                 _sos14?.Dispose();
                 _sos16?.Dispose();
                 _sos17?.Dispose();
+                _gcHeapWalk?.Dispose();
                 _process.Dispose();
                 _dac?.Dispose();
                 throw;
@@ -166,6 +170,7 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
                 _sos14?.Dispose();
                 _sos16?.Dispose();
                 _sos17?.Dispose();
+                _gcHeapWalk?.Dispose();
                 _moduleHelper?.Dispose();
                 _dac?.Dispose();
             }
@@ -207,10 +212,19 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
                     }
 
                     if (initialized)
-                        return _heapHelper = new DacHeap(_sos, _sos8, _sos12, _sos16, _dataReader, _target, data, mts);
+                        return _heapHelper = new DacHeap(_sos, _sos8, _sos12, _sos16, _dataReader, _target, data, mts, GetGCHeapWalker());
 
                     return null;
                 }
+            }
+
+            if (serviceType == typeof(IAbstractGCHeapWalker))
+            {
+                IAbstractGCHeapWalker? w = _gcHeapWalker;
+                if (w is not null)
+                    return w;
+                lock (_serviceLock)
+                    return GetGCHeapWalker();
             }
 
             if (serviceType == typeof(IAbstractTypeHelpers))
@@ -298,6 +312,15 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
                 return _dac;
 
             return null;
+        }
+
+        // Must be called under _serviceLock.
+        private IAbstractGCHeapWalker? GetGCHeapWalker()
+        {
+            if (_gcHeapWalk is null)
+                return null;
+
+            return _gcHeapWalker ??= new DacGCHeapWalker(_gcHeapWalk, _sos.SyncRoot, _target);
         }
 
         public bool IsThreadSafe { get; }

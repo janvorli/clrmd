@@ -159,6 +159,22 @@ namespace Microsoft.Diagnostics.Runtime.DacInterface
             }
         }
 
+        public SOSGCHeapWalk? CreateSOSGCHeapWalk()
+        {
+            IntPtr result = QueryInterface(SOSGCHeapWalk.IID_ISOSGCHeapWalk);
+            if (result == IntPtr.Zero)
+                return null;
+
+            try
+            {
+                return new SOSGCHeapWalk(result);
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
+        }
+
         public ISOSDac17? CreateSOSDacInterface17()
         {
             IntPtr result = QueryInterface(SosDac17.IID_ISOSDacInterface17);

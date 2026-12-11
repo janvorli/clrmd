@@ -36,6 +36,7 @@ namespace Microsoft.Diagnostics.Runtime
         private readonly IMemoryReader _memoryReader;
         private readonly IAbstractTypeHelpers _typeHelpers;
         private readonly ISegmentedDirectMemoryAccess? _directMemoryAccess;
+        private readonly IAbstractGCHeapWalker? _heapWalker;
         private volatile Dictionary<ulong, ulong>? _allocationContexts;
         private volatile (ulong Source, ulong Target)[]? _dependentHandles;
         private volatile SyncBlockContainer? _syncBlocks;
@@ -44,9 +45,10 @@ namespace Microsoft.Diagnostics.Runtime
         private readonly object _heapCacheLock = new();
         private ulong _lastComFlags;
 
-        internal ClrHeap(ClrRuntime runtime, IMemoryReader memoryReader, IAbstractHeap helpers, IAbstractTypeHelpers typeHelpers)
+        internal ClrHeap(ClrRuntime runtime, IMemoryReader memoryReader, IAbstractHeap helpers, IAbstractTypeHelpers typeHelpers, IAbstractGCHeapWalker? heapWalker = null)
         {
             Runtime = runtime;
+            _heapWalker = heapWalker;
             _memoryReader = memoryReader;
             _typeHelpers = typeHelpers;
             _directMemoryAccess = memoryReader as ISegmentedDirectMemoryAccess;
@@ -132,6 +134,42 @@ namespace Microsoft.Diagnostics.Runtime
         /// Gets a value indicating whether the GC heap is in Server mode.
         /// </summary>
         public bool IsServer { get; }
+
+        /// <summary>
+        /// Gets the name of the GC (for example "satori") when it is not the standard CoreCLR GC,
+        /// or <see langword="null"/> for the standard CoreCLR GC.
+        /// </summary>
+        public string? GCName => _heapWalker?.GCName;
+
+        /// <summary>
+        /// Gets a value indicating whether the GC heap has the layout of the standard CoreCLR GC: sub heaps with
+        /// generation tables, finalization queues, and segments or regions. When this is <see langword="false"/>, the
+        /// heap is made of a single <see cref="ClrSubHeap"/> whose <see cref="ClrSegment"/>s describe the ranges of the
+        /// heap that contain objects, and data specific to the standard CoreCLR GC (generation tables, finalization
+        /// queues, mark arrays, OOM information, ...) is not available.
+        /// </summary>
+        public bool HasStandardLayout => _heapWalker is null;
+
+        /// <summary>
+        /// Gets a value indicating whether the collector reported that the heap snapshot may omit objects.
+        /// A partial heap can still be inspected on a best-effort basis.
+        /// </summary>
+        public bool IsHeapWalkPartial => !CanWalkHeap || (!HasStandardLayout && Segments.Any(static segment => segment.IsPartial));
+
+        /// <summary>
+        /// Gets a value indicating whether the non-standard collector's finalization snapshot is complete,
+        /// or <see langword="null"/> if the collector does not report this information.
+        /// </summary>
+        public bool? IsFinalizationQueueComplete =>
+            _heapWalker is IAbstractGCFinalizerWalker walker ? walker.IsFinalizationQueueComplete() : null;
+
+        /// <summary>
+        /// Gets the most recent allocation failure recorded by a non-standard GC, or <see langword="null"/>
+        /// when the GC has no such record. The standard CoreCLR GC exposes OOM information through
+        /// <see cref="ClrSubHeap.OomInfo"/>.
+        /// </summary>
+        public ClrGCOutOfMemoryInfo? GCOutOfMemoryInfo =>
+            _heapWalker is IAbstractGCOomWalker oomWalker ? oomWalker.GetOutOfMemoryInfo() : null;
 
         IClrType IClrHeap.ExceptionType => ExceptionType;
 
@@ -371,6 +409,14 @@ namespace Microsoft.Diagnostics.Runtime
             if (!segment.ObjectRange.Contains(startAddress))
                 yield break;
 
+            if (_heapWalker is not null)
+            {
+                foreach (ClrObject walkerObject in EnumerateObjectsWithHeapWalker(segment, startAddress))
+                    yield return walkerObject;
+
+                yield break;
+            }
+
             uint pointerSize = (uint)_memoryReader.PointerSize;
             uint minObjSize = pointerSize * 3;
             uint objSkip = segment.Kind != GCSegmentKind.Large ? minObjSize : 85000;
@@ -431,6 +477,27 @@ namespace Microsoft.Diagnostics.Runtime
 
                 obj += size;
                 obj = SkipAllocationContext(segment, obj);
+            }
+        }
+
+        // The GC parses its own heap ranges. Objects are reported starting with the one that contains startAddress.
+        private IEnumerable<ClrObject> EnumerateObjectsWithHeapWalker(ClrSegment segment, ulong startAddress)
+        {
+            foreach (GCHeapObjectInfo info in _heapWalker!.EnumerateObjects(segment.FirstObjectAddress))
+            {
+                if (!info.IsValid)
+                {
+                    if (info.Address >= startAddress)
+                        yield return new ClrObject(info.Address, ErrorType);
+
+                    yield break;
+                }
+
+                if (info.Address + info.Size <= startAddress)
+                    continue;
+
+                ClrType? type = _typeFactory.GetOrCreateType(info.MethodTable, info.Address);
+                yield return new ClrObject(info.Address, type ?? ErrorType);
             }
         }
 
@@ -675,6 +742,7 @@ namespace Microsoft.Diagnostics.Runtime
         ///     ClrRuntime.EnumerateHandles().Where(handle => handle.IsStrong)
         ///     ClrRuntime.EnumerateThreads().SelectMany(thread => thread.EnumerateStackRoots())
         ///     ClrHeap.EnumerateFinalizerRoots()
+        ///     ClrHeap.EnumerateFrozenRoots()
         ///     ClrHeap.EnumerateAdditionalRoots()
         /// </summary>
         public IEnumerable<ClrRoot> EnumerateRoots()
@@ -715,6 +783,12 @@ namespace Microsoft.Diagnostics.Runtime
             foreach (ClrRoot root in EnumerateFinalizerRoots())
                 yield return root;
 
+            if (!HasStandardLayout)
+            {
+                foreach (ClrRoot root in EnumerateFrozenRoots())
+                    yield return root;
+            }
+
             // Threads
             foreach (ClrThread thread in Runtime.Threads.Where(t => t.IsAlive))
                 foreach (ClrRoot root in thread.EnumerateStackRoots())
@@ -723,6 +797,27 @@ namespace Microsoft.Diagnostics.Runtime
             // Additional roots not surfaced above (regular + thread statics on .NET 9/10)
             foreach (ClrRoot root in EnumerateAdditionalRoots())
                 yield return root;
+        }
+
+        /// <summary>
+        /// Enumerates immortal objects as roots on a non-standard collector's frozen heap.
+        /// </summary>
+        public IEnumerable<ClrRoot> EnumerateFrozenRoots()
+        {
+            if (HasStandardLayout)
+                yield break;
+
+            foreach (ClrSegment segment in Segments)
+            {
+                if (segment.Kind != GCSegmentKind.Frozen)
+                    continue;
+
+                foreach (ClrObject obj in segment.EnumerateObjects(carefully: true))
+                {
+                    if (obj.IsValid && !obj.IsFree)
+                        yield return new ClrRoot(obj.Address, obj, ClrRootKind.FrozenObject, isInterior: false, isPinned: true);
+                }
+            }
         }
 
         /// <summary>
@@ -914,12 +1009,18 @@ namespace Microsoft.Diagnostics.Runtime
         /// <summary>
         /// Enumerates all finalizable objects on the heap.
         /// </summary>
-        public IEnumerable<ClrObject> EnumerateFinalizableObjects() => EnumerateFinalizers(SubHeaps.Select(heap => heap.FinalizerQueueObjects)).Select(f => f.Object);
+        public IEnumerable<ClrObject> EnumerateFinalizableObjects()
+            => _heapWalker is IAbstractGCFinalizerWalker finalizerWalker
+                ? EnumerateFinalizableObjects(finalizerWalker)
+                : EnumerateFinalizers(SubHeaps.Select(heap => heap.FinalizerQueueObjects)).Select(f => f.Object);
 
         /// <summary>
         /// Enumerates all finalizable objects on the heap.
         /// </summary>
-        public IEnumerable<ClrRoot> EnumerateFinalizerRoots() => EnumerateFinalizers(SubHeaps.Select(heap => heap.FinalizerQueueRoots));
+        public IEnumerable<ClrRoot> EnumerateFinalizerRoots()
+            => _heapWalker is IAbstractGCFinalizerWalker finalizerWalker
+                ? EnumerateFinalizerRoots(finalizerWalker)
+                : EnumerateFinalizers(SubHeaps.Select(heap => heap.FinalizerQueueRoots));
         IEnumerable<IClrRoot> IClrHeap.EnumerateFinalizerRoots() => EnumerateFinalizerRoots().Cast<IClrRoot>();
 
         /// <summary>
@@ -1094,7 +1195,7 @@ namespace Microsoft.Diagnostics.Runtime
                         if (seg is null)
                             yield break;
 
-                        bool large = seg.Kind is GCSegmentKind.Large or GCSegmentKind.Pinned;
+                        bool large = seg.Kind is GCSegmentKind.Large or GCSegmentKind.Pinned || !HasStandardLayout;
                         if (obj + size > seg.End || (!large && size > MaxGen2ObjectSize))
                             yield break;
                     }
@@ -1213,7 +1314,7 @@ namespace Microsoft.Diagnostics.Runtime
                         if (seg is null)
                             yield break;
 
-                        bool large = seg.Kind is GCSegmentKind.Large or GCSegmentKind.Pinned;
+                        bool large = seg.Kind is GCSegmentKind.Large or GCSegmentKind.Pinned || !HasStandardLayout;
                         if (obj + size > seg.End || (!large && size > MaxGen2ObjectSize))
                             yield break;
                     }
@@ -1291,7 +1392,7 @@ namespace Microsoft.Diagnostics.Runtime
                         if (seg is null)
                             yield break;
 
-                        bool large = seg.Kind is GCSegmentKind.Large or GCSegmentKind.Pinned;
+                        bool large = seg.Kind is GCSegmentKind.Large or GCSegmentKind.Pinned || !HasStandardLayout;
                         if (obj + size > seg.End || (!large && size > MaxGen2ObjectSize))
                             yield break;
                     }
@@ -1388,6 +1489,61 @@ namespace Microsoft.Diagnostics.Runtime
                         yield return new ClrRoot(ptr, new ClrObject(obj, type), ClrRootKind.FinalizerQueue, isInterior: false, isPinned: false);
                 }
             }
+        }
+
+        /// <summary>
+        /// Enumerates the objects in the finalization snapshot of a non-standard collector, with their queue state.
+        /// </summary>
+        public IEnumerable<ClrFinalizationEntry> EnumerateFinalizationEntries()
+        {
+            if (_heapWalker is not IAbstractGCFinalizerWalker walker)
+                yield break;
+
+            foreach (GCFinalizableObjectInfo item in walker.EnumerateFinalizableObjects())
+            {
+                TryGetFinalizableObject(item.Address, out ClrObject obj);
+                if (!obj.IsValid)
+                    obj = new ClrObject(item.Address, null);
+                yield return new ClrFinalizationEntry(obj, item.State == GCFinalizableObjectState.Ready,
+                    item.IsCritical, item.IsPartial || !obj.IsValid);
+            }
+        }
+
+        private IEnumerable<ClrObject> EnumerateFinalizableObjects(IAbstractGCFinalizerWalker finalizerWalker)
+        {
+            foreach (GCFinalizableObjectInfo item in finalizerWalker.EnumerateFinalizableObjects())
+            {
+                if (TryGetFinalizableObject(item.Address, out ClrObject obj))
+                    yield return obj;
+            }
+        }
+
+        private IEnumerable<ClrRoot> EnumerateFinalizerRoots(IAbstractGCFinalizerWalker finalizerWalker)
+        {
+            foreach (GCFinalizableObjectInfo item in finalizerWalker.EnumerateFinalizableObjects())
+            {
+                if (item.State == GCFinalizableObjectState.Ready &&
+                    item.RootAddress != 0 &&
+                    TryGetFinalizableObject(item.Address, out ClrObject obj))
+                {
+                    yield return new ClrRoot(item.RootAddress, obj, ClrRootKind.FinalizerQueue, isInterior: false, isPinned: false);
+                }
+            }
+        }
+
+        private bool TryGetFinalizableObject(ulong address, out ClrObject obj)
+        {
+            obj = default;
+            if (address == 0)
+                return false;
+
+            ulong mt = _memoryReader.ReadPointer(address);
+            ClrType? type = _typeFactory.GetOrCreateType(mt, address);
+            if (type is null)
+                return false;
+
+            obj = new ClrObject(address, type);
+            return true;
         }
 
         internal ClrType? GetOrCreateTypeFromSignature(ClrModule module, SigParser sigParser, IEnumerable<ClrGenericParameter> typeParameters, IEnumerable<ClrGenericParameter> methodParameters, IReadOnlyList<ClrType?>? concreteTypeArgs = null)
@@ -1995,5 +2151,31 @@ namespace Microsoft.Diagnostics.Runtime
 
         private static int MarkBitOf(ulong address) => (int)((address / MarkBitPitch) % MarkWordWidth);
         private static ulong MarkWordOf(ulong address) => address / MarkWordSize;
+    }
+
+    /// <summary>
+    /// An entry in a non-standard collector's finalization snapshot.
+    /// </summary>
+    public readonly struct ClrFinalizationEntry
+    {
+        internal ClrFinalizationEntry(ClrObject obj, bool isReady, bool isCritical, bool isPartial)
+        {
+            Object = obj;
+            IsReady = isReady;
+            IsCritical = isCritical;
+            IsPartial = isPartial;
+        }
+
+        /// <summary>Gets the object in the queue.</summary>
+        public ClrObject Object { get; }
+
+        /// <summary>Gets a value indicating whether the finalizer is ready to run.</summary>
+        public bool IsReady { get; }
+
+        /// <summary>Gets a value indicating whether this object has a critical finalizer.</summary>
+        public bool IsCritical { get; }
+
+        /// <summary>Gets a value indicating whether the entry was read from an incomplete snapshot or its object was unreadable.</summary>
+        public bool IsPartial { get; }
     }
 }

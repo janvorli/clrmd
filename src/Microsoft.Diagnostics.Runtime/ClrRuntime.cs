@@ -372,7 +372,7 @@ namespace Microsoft.Diagnostics.Runtime
                         if (heapHelpers is null || typeHelpers is null)
                             throw new InvalidDataException("Unable to create a ClrHeap for this runtime. This may indicate that the CLR wasn't fully initialized at the time the dump was taken, or the dump is corrupt or truncated.");
 
-                        heap = new(this, DataTarget.DataReader, heapHelpers, typeHelpers);
+                        heap = new(this, DataTarget.DataReader, heapHelpers, typeHelpers, GetService<IAbstractGCHeapWalker>());
                         _heap = heap;
                     }
 

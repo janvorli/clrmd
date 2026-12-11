@@ -31,6 +31,7 @@ namespace Microsoft.Diagnostics.Runtime
             Generation2 = segInfo.Generation2;
             Flags = segInfo.Flags;
             BackgroundAllocated = segInfo.BackgroundAllocated;
+            IsPartial = segInfo.IsPartial;
         }
 
         public bool Equals(IClrSegment? other)
@@ -86,14 +87,21 @@ namespace Microsoft.Diagnostics.Runtime
         public ClrSegmentFlags Flags { get; internal set; }
 
         /// <summary>
-        /// Gets the range of memory reserved (but not committed) for this segment.
+        /// Gets the range of memory reserved (but not committed) for this segment. This is empty when
+        /// the range is not reported by the GC.
         /// </summary>
         public MemoryRange ReservedMemory { get; internal set; }
 
         /// <summary>
-        /// Gets the range of memory committed for the segment (this may be larger than MemoryRange).
+        /// Gets the range of memory committed for the segment (this may be larger than <see cref="ObjectRange"/>).
+        /// This is empty when the range is not reported by the GC.
         /// </summary>
         public MemoryRange CommittedMemory { get; internal set; }
+
+        /// <summary>
+        /// Gets a value indicating whether the collector reported that this range might not be fully walkable.
+        /// </summary>
+        public bool IsPartial { get; }
 
         /// <summary>
         /// Gets the first object on this segment or 0 if this segment contains no objects.
@@ -154,6 +162,8 @@ namespace Microsoft.Diagnostics.Runtime
 
         internal ulong MaxObjectSize => Kind switch
         {
+            // Other GCs may have huge objects in any segment.
+            _ when !SubHeap.Heap.HasStandardLayout => int.MaxValue,
             GCSegmentKind.Frozen => int.MaxValue,
             GCSegmentKind.Pinned => int.MaxValue,
             GCSegmentKind.Large => int.MaxValue,

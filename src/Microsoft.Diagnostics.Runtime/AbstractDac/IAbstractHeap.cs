@@ -46,6 +46,12 @@ namespace Microsoft.Diagnostics.Runtime.AbstractDac
         Unknown,
         Workstation,
         Server,
+
+        /// <summary>
+        /// A GC that does not have the data structures of the standard CoreCLR GC.
+        /// Its heap is walked with <see cref="IAbstractGCHeapWalker"/>.
+        /// </summary>
+        Other,
     }
 
 
@@ -95,6 +101,7 @@ namespace Microsoft.Diagnostics.Runtime.AbstractDac
 
     public struct SegmentInfo
     {
+        internal bool IsPartial { get; set; }
         public ulong Address { get; set; }
         public GCSegmentKind Kind { get; set; }
         public MemoryRange ObjectRange { get; set; }

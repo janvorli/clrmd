@@ -22,6 +22,7 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
         private readonly IMemoryReader _memoryReader;
         private readonly TargetProperties _target;
         private readonly GCState _gcState;
+        private readonly IAbstractGCHeapWalker? _heapWalker;
         private readonly HashSet<ulong> _validMethodTables = new();
 
         private const uint LegacySyncBlockRecLevelMask = 0x0000FC00;
@@ -33,8 +34,9 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
         private const uint SyncBlockSpinLock = 0x10000000;
         private const uint SyncBlockHashOrSyncBlockIndex = 0x08000000;
 
-        public DacHeap(SOSDac sos, SOSDac8? sos8, SosDac12? sos12, ISOSDac16? sos16, IMemoryReader reader, TargetProperties target, in GCInfo gcInfo, in CommonMethodTables commonMethodTables)
+        public DacHeap(SOSDac sos, SOSDac8? sos8, SosDac12? sos12, ISOSDac16? sos16, IMemoryReader reader, TargetProperties target, in GCInfo gcInfo, in CommonMethodTables commonMethodTables, IAbstractGCHeapWalker? heapWalker = null)
         {
+            _heapWalker = heapWalker;
             _sos = sos;
             _sos8 = sos8;
             _sos12 = sos12;
@@ -44,7 +46,7 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
 
             _gcState = new()
             {
-                Kind = gcInfo.ServerMode != 0 ? GCKind.Server : GCKind.Workstation,
+                Kind = heapWalker is not null ? GCKind.Other : gcInfo.ServerMode != 0 ? GCKind.Server : GCKind.Workstation,
                 AreGCStructuresValid = gcInfo.GCStructuresValid != 0,
                 HeapCount = gcInfo.HeapCount,
                 MaxGeneration = gcInfo.MaxGeneration,
@@ -176,6 +178,9 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
 
         public IEnumerable<SubHeapInfo> EnumerateSubHeaps()
         {
+            if (_heapWalker is not null)
+                return new[] { CreateSubHeapInfo(_heapWalker) };
+
             List<SubHeapInfo>? results = null;
             lock (_sos.SyncRoot)
             {
@@ -203,6 +208,45 @@ namespace Microsoft.Diagnostics.Runtime.DacImplementation
             }
 
             return (IEnumerable<SubHeapInfo>?)results ?? Array.Empty<SubHeapInfo>();
+        }
+
+        // A GC without the data structures of the CoreCLR GC has a single heap, with a segment for every heap range.
+        internal static SubHeapInfo CreateSubHeapInfo(IAbstractGCHeapWalker heapWalker)
+        {
+            List<SegmentInfo> segments = new();
+            foreach (GCHeapRangeInfo range in heapWalker.EnumerateHeapRanges())
+            {
+                if (range.End <= range.Start)
+                    continue;
+
+                MemoryRange objectRange = new(range.Start, range.End);
+                segments.Add(new SegmentInfo
+                {
+                    Address = range.Start,
+                    Kind = range.Kind switch
+                    {
+                        GCHeapRangeKind.Large => GCSegmentKind.Large,
+                        GCHeapRangeKind.Pinned => GCSegmentKind.Pinned,
+                        GCHeapRangeKind.NonGC => GCSegmentKind.Frozen,
+                        _ => range.Generation switch
+                        {
+                            0 => GCSegmentKind.Generation0,
+                            1 => GCSegmentKind.Generation1,
+                            _ => GCSegmentKind.Generation2,
+                        },
+                    },
+                    ObjectRange = objectRange,
+                    IsPartial = range.IsPartial,
+                });
+            }
+
+            segments.Sort((x, y) => x.ObjectRange.Start.CompareTo(y.ObjectRange.Start));
+            return new SubHeapInfo
+            {
+                Segments = segments.ToArray(),
+                // There is no finalization queue in the CoreCLR GC format; report empty queues.
+                FinalizationPointers = new ulong[7],
+            };
         }
 
         private SubHeapInfo CreateSubHeapInfo(ulong address, int i, HeapDetails heapData)
